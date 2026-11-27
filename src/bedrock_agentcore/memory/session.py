@@ -397,6 +397,7 @@ class MemorySessionManager:
                 resolved_namespace = namespace.format(
                     actorId=actor_id,
                     sessionId=session_id,
+                    memoryStrategyId=config.strategy_id or "",
                     strategyId=config.strategy_id or "",
                 )
                 search_query = f"{config.retrieval_query} {user_input}" if config.retrieval_query else user_input
