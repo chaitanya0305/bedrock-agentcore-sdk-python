@@ -7,6 +7,7 @@ from typing import Any, Dict, List
 from unittest import mock
 from unittest.mock import MagicMock, Mock, patch
 
+import boto3
 import pytest
 from botocore.config import Config as BotocoreConfig
 from botocore.exceptions import ClientError
@@ -1821,7 +1822,33 @@ class TestSession:
 
                 assert result == mock_turns
                 # Updated to match the new method signature with max_results=None (auto-calculated)
-                mock_get_turns.assert_called_once_with("user-123", "session-456", 3, None, None, None)
+                mock_get_turns.assert_called_once_with("user-123", "session-456", 3, None, False, None)
+
+    def test_session_get_last_k_turns_branch_without_include_parent_branches(self):
+        """MemorySession.get_last_k_turns(branch_name=...) must send a valid boolean includeParentBranches."""
+        from botocore.stub import Stubber
+
+        boto_session = boto3.Session(aws_access_key_id="x", aws_secret_access_key="y", region_name="us-west-2")
+        manager = MemorySessionManager(
+            memory_id="testMemory-1234567890", region_name="us-west-2", boto3_session=boto_session
+        )
+        session = manager.create_memory_session(actor_id="user-123", session_id="session-456")
+
+        with Stubber(manager._data_plane_client) as stubber:
+            stubber.add_response(
+                "list_events",
+                {"events": []},
+                {
+                    "memoryId": "testMemory-1234567890",
+                    "actorId": "user-123",
+                    "sessionId": "session-456",
+                    "maxResults": 100,
+                    "includePayloads": True,
+                    "filter": {"branch": {"name": "alt-branch", "includeParentBranches": False}},
+                },
+            )
+            assert session.get_last_k_turns(k=3, branch_name="alt-branch") == []
+            stubber.assert_no_pending_responses()
 
     def test_session_get_event_delegation(self):
         """Test MemorySession.get_event delegates to manager."""
