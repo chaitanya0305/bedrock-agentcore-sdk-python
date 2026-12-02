@@ -1586,6 +1586,39 @@ class TestSessionManager:
                 second_batch = mock_client_instance.batch_delete_memory_records.call_args_list[1][1]["records"]
                 assert len(second_batch) == 50
 
+    def test_delete_all_long_term_memories_in_namespace_deletes_every_page(self):
+        """Every record in the namespace is deleted, not just the first max_results of the listing."""
+        with patch("boto3.Session") as mock_session_class:
+            mock_session = MagicMock()
+            mock_session.region_name = "us-west-2"
+            mock_client_instance = MagicMock()
+            mock_session.client.return_value = mock_client_instance
+            mock_session_class.return_value = mock_session
+
+            manager = MemorySessionManager(memory_id="testMemory-1234567890", region_name="us-west-2")
+
+            # 25 records on the first page and 120 on the second: 145 in the namespace
+            mock_paginator = MagicMock()
+            mock_paginator.paginate.return_value = [
+                {"memoryRecordSummaries": [{"memoryRecordId": f"rec-{i}"} for i in range(25)]},
+                {"memoryRecordSummaries": [{"memoryRecordId": f"rec-{i}"} for i in range(25, 145)]},
+            ]
+            mock_client_instance.get_paginator.return_value = mock_paginator
+            mock_client_instance.batch_delete_memory_records.side_effect = lambda memoryId, records: {
+                "successfulRecords": [{"memoryRecordId": r["memoryRecordId"]} for r in records],
+                "failedRecords": [],
+            }
+
+            result = manager.delete_all_long_term_memories_in_namespace("test/namespace/")
+
+            mock_paginator.paginate.assert_called_once_with(
+                memoryId="testMemory-1234567890", namespace="test/namespace/"
+            )
+            batches = [c.kwargs["records"] for c in mock_client_instance.batch_delete_memory_records.call_args_list]
+            assert [len(batch) for batch in batches] == [100, 45]
+            assert [r["memoryRecordId"] for batch in batches for r in batch] == [f"rec-{i}" for i in range(145)]
+            assert len(result["successfulRecords"]) == 145
+
     def test_delete_all_long_term_memories_in_namespace_partial_failure(self):
         """Test delete_all_long_term_memories_in_namespace with some failed records."""
         with patch("boto3.Session") as mock_session_class:

@@ -2,6 +2,7 @@
 
 import logging
 import os
+import sys
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Union
@@ -1104,9 +1105,9 @@ class MemorySessionManager:
         """
         logger.info("🗑️ Deleting all long-term memories in namespace '%s'...", namespace)
 
-        # Retrieve all memory records in the specified namespace
+        # Retrieve all memory records in the specified namespace, not just the first max_results (default 10)
         # TODO: revisit after full deprecation of namespace fields
-        memory_records = self.list_long_term_memory_records(namespace=namespace)
+        memory_records = self.list_long_term_memory_records(namespace=namespace, max_results=sys.maxsize)
         logger.info("  -> Found %d memory records to delete", len(memory_records))
 
         if not memory_records:
