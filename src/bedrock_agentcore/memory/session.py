@@ -211,6 +211,9 @@ class MemorySessionManager:
 
         def serialize_timestamp_as_float(serialized, value, shape, name):
             if isinstance(value, datetime):
+                # A naive datetime is UTC, as botocore reads it; datetime.timestamp() would read it as local time.
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=timezone.utc)
                 serialized[name] = value.timestamp()  # Convert to float (seconds since epoch with fractional seconds)
             else:
                 original_serialize_timestamp(serialized, value, shape, name)

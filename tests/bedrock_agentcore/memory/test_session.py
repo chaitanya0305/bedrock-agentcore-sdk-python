@@ -1,12 +1,15 @@
 """Unit tests for Session Manager and MemorySession classes - no external connections."""
 
 import asyncio
+import json
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List
 from unittest import mock
 from unittest.mock import MagicMock, Mock, patch
 
+import boto3
 import pytest
 from botocore.config import Config as BotocoreConfig
 from botocore.exceptions import ClientError
@@ -3434,6 +3437,37 @@ class TestAdditionalCoverage:
             assert serialized["test_field"] == test_datetime.timestamp()
             # Should NOT have called the original function
             original_serialize.assert_not_called()
+
+    def test_naive_event_timestamp_is_serialized_as_utc(self, monkeypatch):
+        """A naive event_timestamp is read as UTC, as botocore does, not as the host's local time."""
+        monkeypatch.setenv("TZ", "America/Los_Angeles")
+        time.tzset()
+        try:
+            manager = MemorySessionManager(
+                memory_id="testMemory-1234567890",
+                region_name="us-west-2",
+                boto3_session=boto3.Session(
+                    aws_access_key_id="testing", aws_secret_access_key="testing", region_name="us-west-2"
+                ),
+            )
+            sent = {}
+
+            def capture(params, **kwargs):
+                # Read the serialized request and answer it here, so nothing is sent.
+                sent.update(json.loads(params["body"]))
+                return MagicMock(status_code=200), {"event": {"eventId": "e"}}
+
+            manager._data_plane_client.meta.events.register("before-call.bedrock-agentcore.CreateEvent", capture)
+            manager.add_turns(
+                actor_id="actor",
+                session_id="session",
+                messages=[ConversationalMessage("hi", MessageRole.USER)],
+                event_timestamp=datetime(2026, 1, 1, 12, 0, 0),
+            )
+            assert sent["eventTimestamp"] == datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc).timestamp()
+        finally:
+            monkeypatch.undo()
+            time.tzset()
 
 
 class TestAddTurnsWithDataClasses:
