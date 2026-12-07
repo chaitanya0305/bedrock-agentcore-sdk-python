@@ -2941,8 +2941,8 @@ class TestAdditionalCoverage:
                     assert len(memories) == 2  # Only records with score >= 0.4
                     assert "Response with 2 memories" in response
 
-    def test_list_events_empty_events_break(self):
-        """Test list_events when empty events are returned - covers lines 493->526."""
+    def test_list_events_empty_page_with_next_token_continues(self):
+        """An empty page that still carries a nextToken does not end the pagination."""
         with patch("boto3.Session") as mock_session_class:
             mock_session = MagicMock()
             mock_session.region_name = "us-west-2"
@@ -2952,16 +2952,18 @@ class TestAdditionalCoverage:
 
             manager = MemorySessionManager(memory_id="test-memory", region_name="us-west-2")
 
-            # Mock response with empty events on second call
+            # A filtered page can be empty while later pages still hold matching events
             mock_client_instance.list_events.side_effect = [
                 {"events": [{"eventId": "event-1", "eventTimestamp": datetime.now()}], "nextToken": "token-123"},
-                {"events": [], "nextToken": "token-456"},  # Empty events should break the loop
+                {"events": [], "nextToken": "token-456"},
+                {"events": [{"eventId": "event-2", "eventTimestamp": datetime.now()}]},
             ]
 
             result = manager.list_events(actor_id="user-123", session_id="session-456")
 
-            assert len(result) == 1
-            assert mock_client_instance.list_events.call_count == 2
+            assert [event["eventId"] for event in result] == ["event-1", "event-2"]
+            assert mock_client_instance.list_events.call_count == 3
+            assert mock_client_instance.list_events.call_args_list[2].kwargs["nextToken"] == "token-456"
 
     def test_list_events_max_iterations_warning(self):
         """Test list_events max iterations warning - covers lines 517-518."""
@@ -2990,8 +2992,8 @@ class TestAdditionalCoverage:
                 )
                 assert len(result) > 0
 
-    def test_list_events_debug_logging_no_events(self):
-        """Test list_events debug logging when no events returned - covers line 527."""
+    def test_list_events_no_events_and_no_next_token(self):
+        """An empty last page ends the pagination after one call."""
         with patch("boto3.Session") as mock_session_class:
             mock_session = MagicMock()
             mock_session.region_name = "us-west-2"
@@ -3004,12 +3006,50 @@ class TestAdditionalCoverage:
             # Mock response with no events
             mock_client_instance.list_events.return_value = {"events": []}
 
-            with patch("bedrock_agentcore.memory.session.logger") as mock_logger:
-                result = manager.list_events(actor_id="user-123", session_id="session-456")
+            result = manager.list_events(actor_id="user-123", session_id="session-456")
 
-                # Should have logged debug message about no events
-                mock_logger.debug.assert_called_with("No more events returned, ending pagination")
-                assert len(result) == 0
+            assert result == []
+            assert mock_client_instance.list_events.call_count == 1
+
+    @pytest.mark.parametrize("max_results", [1, 100])
+    def test_list_events_metadata_filter_scans_past_pages_without_matches(self, max_results):
+        """ListEvents filters after reading a page, so pages without a match must not end the scan."""
+        with patch("boto3.Session") as mock_session_class:
+            mock_session = MagicMock()
+            mock_session.region_name = "us-west-2"
+            mock_client_instance = MagicMock()
+            mock_session.client.return_value = mock_client_instance
+            mock_session_class.return_value = mock_session
+
+            manager = MemorySessionManager(memory_id="test-memory", region_name="us-west-2")
+
+            # 250 events, newest first; only the oldest has location=NYC.
+            stored = [{"eventId": f"event-{i:03d}", "location": "NYC" if i == 0 else "SEA"} for i in range(249, -1, -1)]
+
+            def list_events(**kwargs):
+                start = int(kwargs.get("nextToken", 0))
+                end = start + kwargs["maxResults"]
+                wanted = kwargs["filter"]["eventMetadata"][0]["right"]["metadataValue"]["stringValue"]
+                response = {"events": [e for e in stored[start:end] if e["location"] == wanted]}
+                if end < len(stored):
+                    response["nextToken"] = str(end)
+                return response
+
+            mock_client_instance.list_events.side_effect = list_events
+            nyc_filter = [
+                {
+                    "left": {"metadataKey": "location"},
+                    "operator": "EQUALS_TO",
+                    "right": {"metadataValue": {"stringValue": "NYC"}},
+                }
+            ]
+
+            result = manager.list_events(
+                actor_id="user-123", session_id="session-456", eventMetadata=nyc_filter, max_results=max_results
+            )
+
+            assert [event["eventId"] for event in result] == ["event-000"]
+            assert all(c.kwargs["maxResults"] == 100 for c in mock_client_instance.list_events.call_args_list)
 
     def test_list_branches_empty_events_break(self):
         """Test list_branches when empty events are returned - covers lines 553->575."""

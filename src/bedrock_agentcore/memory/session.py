@@ -651,7 +651,9 @@ class MemorySessionManager:
                     "memoryId": self._memory_id,
                     "actorId": actor_id,
                     "sessionId": session_id,
-                    "maxResults": min(100, max_results - len(all_events)),
+                    # Always ask for a full page. ListEvents applies the filter after it reads
+                    # maxResults events, so a smaller page only means more round trips.
+                    "maxResults": 100,
                     "includePayloads": include_payload,
                 }
 
@@ -676,11 +678,8 @@ class MemorySessionManager:
 
                 events = response.get("events", [])
 
-                # If no events returned, break to prevent infinite loop
-                if not events:
-                    logger.debug("No more events returned, ending pagination")
-                    break
-
+                # A filtered page can be empty while later pages still hold matching events,
+                # so only the absence of a nextToken ends the pagination.
                 all_events.extend([Event(event) for event in events])
 
                 next_token = response.get("nextToken")
