@@ -1102,36 +1102,44 @@ class AgentCoreMemorySessionManager(RepositorySessionManager, SessionRepository)
         if not messages_to_send:
             return []
 
-        # Group all messages by session_id, combining conversational and blob messages
-        # Structure: {session_id: {"payload": [...], "timestamp": latest_timestamp, "metadata": {...}}}
-        session_groups: dict[str, dict[str, Any]] = {}
+        # Group all messages by session_id, combining conversational and blob messages.
+        # A session's messages are split into consecutive events of at most
+        # MAX_EVENT_PAYLOAD_ITEMS payload items, the CreateEvent limit. The buffer can
+        # hold more than that: a failed flush puts its messages back and new ones keep
+        # arriving, so a single event per session would be rejected on every retry.
+        # Structure: {session_id: [{"payload": [...], "timestamp": latest, "metadata": {...}, "indices": [...]}]}
+        session_groups: dict[str, list[dict[str, Any]]] = {}
 
-        for buffered_msg in messages_to_send:
-            sid = buffered_msg.session_id
-            if sid not in session_groups:
-                session_groups[sid] = {"payload": [], "timestamp": buffered_msg.timestamp, "metadata": {}}
-
+        for index, buffered_msg in enumerate(messages_to_send):
             if buffered_msg.is_blob:
-                for msg in buffered_msg.messages:
-                    session_groups[sid]["payload"].append({"blob": json.dumps(msg)})
+                items = [{"blob": json.dumps(msg)} for msg in buffered_msg.messages]
             else:
-                for text, role in buffered_msg.messages:
-                    session_groups[sid]["payload"].append(
-                        {"conversational": {"content": {"text": text}, "role": role.upper()}}
-                    )
+                items = [
+                    {"conversational": {"content": {"text": text}, "role": role.upper()}}
+                    for text, role in buffered_msg.messages
+                ]
+
+            chunks = session_groups.setdefault(buffered_msg.session_id, [])
+            if not chunks or len(chunks[-1]["payload"]) + len(items) > MAX_EVENT_PAYLOAD_ITEMS:
+                chunks.append({"payload": [], "timestamp": buffered_msg.timestamp, "metadata": {}, "indices": []})
+            group = chunks[-1]
+            group["payload"].extend(items)
+            group["indices"].append(index)
 
             # Use the latest timestamp for the combined event
-            if buffered_msg.timestamp > session_groups[sid]["timestamp"]:
-                session_groups[sid]["timestamp"] = buffered_msg.timestamp
+            if buffered_msg.timestamp > group["timestamp"]:
+                group["timestamp"] = buffered_msg.timestamp
 
             # Merge metadata (later entries override earlier for same key)
             if buffered_msg.metadata:
-                session_groups[sid]["metadata"].update(buffered_msg.metadata)
+                group["metadata"].update(buffered_msg.metadata)
 
         results = []
+        sent_indices: set[int] = set()
         try:
-            # Send one create_event per session_id with all messages (conversational + blob)
-            for session_id, group in session_groups.items():
+            # Send each session's messages (conversational + blob) in order, one event per chunk
+            flat_groups = [(sid, group) for sid, chunks in session_groups.items() for group in chunks]
+            for session_id, group in flat_groups:
                 create_event_kwargs: dict[str, Any] = {
                     "memoryId": self.config.memory_id,
                     "actorId": self.config.actor_id,
@@ -1143,6 +1151,7 @@ class AgentCoreMemorySessionManager(RepositorySessionManager, SessionRepository)
                     create_event_kwargs["metadata"] = group["metadata"]
                 event = self.memory_client.gmdp_client.create_event(**create_event_kwargs)
                 results.append(event)
+                sent_indices.update(group["indices"])
                 logger.debug(
                     "Flushed batched event for session %s with %d messages: %s",
                     session_id,
@@ -1151,9 +1160,12 @@ class AgentCoreMemorySessionManager(RepositorySessionManager, SessionRepository)
                 )
 
         except Exception as e:
-            # Restore messages to buffer so they aren't lost
+            # Restore the unsent messages to the buffer so they aren't lost. Events that
+            # were already created are not put back, or a retry would store them twice.
             with self._message_lock:
-                self._message_buffer[:0] = messages_to_send
+                self._message_buffer[:0] = [
+                    msg for index, msg in enumerate(messages_to_send) if index not in sent_indices
+                ]
             logger.error("Failed to flush messages to AgentCore Memory: %s", e)
             raise SessionException(f"Failed to flush messages: {e}") from e
 

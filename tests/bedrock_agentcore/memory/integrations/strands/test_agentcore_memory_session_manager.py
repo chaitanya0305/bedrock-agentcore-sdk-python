@@ -2202,9 +2202,95 @@ class TestBatchingFlush:
         with pytest.raises(SessionException, match="Failed to flush messages"):
             batching_session_manager._flush_messages()
 
-        # ALL messages should still be in buffer (even session A's which "succeeded")
-        # This is because buffer is only cleared after ALL succeed
-        assert batching_session_manager.pending_message_count() == 4
+        # Only session B's messages stay buffered. Session A's event was created, so
+        # putting it back would store it a second time on the retry.
+        assert batching_session_manager.pending_message_count() == 2
+        assert {buf.session_id for buf in batching_session_manager._message_buffer} == {"session-B"}
+
+    def test__flush_messages_splits_payload_at_event_item_limit(self, batching_session_manager, mock_memory_client):
+        """A flush of more than 100 messages is sent as consecutive events of at most 100 items."""
+        sent_payloads = []
+
+        def track_create_event(**kwargs):
+            sent_payloads.append(kwargs["payload"])
+            return {"eventId": f"event_{len(sent_payloads)}"}
+
+        mock_memory_client.gmdp_client.create_event.side_effect = track_create_event
+        base_time = datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+        batching_session_manager._message_buffer = [
+            BufferedMessage("test-session-456", [(f"Message_{i}", "user")], False, base_time + timedelta(seconds=i))
+            for i in range(250)
+        ]
+
+        results = batching_session_manager._flush_messages()
+
+        assert [len(payload) for payload in sent_payloads] == [100, 100, 50]
+        texts = [item["conversational"]["content"]["text"] for payload in sent_payloads for item in payload]
+        assert texts == [f"Message_{i}" for i in range(250)]
+        timestamps = [
+            call.kwargs["eventTimestamp"] for call in mock_memory_client.gmdp_client.create_event.call_args_list
+        ]
+        assert timestamps == sorted(timestamps)
+        assert len(results) == 3
+        assert batching_session_manager.pending_message_count() == 0
+
+    def test__flush_messages_partial_chunk_failure_keeps_only_unsent(
+        self, batching_session_manager, mock_memory_client
+    ):
+        """When a later chunk fails, the chunks already stored are not buffered again."""
+        calls = []
+
+        def fail_second_chunk(**kwargs):
+            calls.append(kwargs["payload"])
+            if len(calls) == 2:
+                raise Exception("API Error on second chunk")
+            return {"eventId": f"event_{len(calls)}"}
+
+        mock_memory_client.gmdp_client.create_event.side_effect = fail_second_chunk
+        base_time = datetime(2024, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+        batching_session_manager._message_buffer = [
+            BufferedMessage("test-session-456", [(f"Message_{i}", "user")], False, base_time) for i in range(150)
+        ]
+
+        with pytest.raises(SessionException, match="Failed to flush messages"):
+            batching_session_manager._flush_messages()
+
+        assert batching_session_manager.pending_message_count() == 50
+        assert batching_session_manager._message_buffer[0].messages == [("Message_100", "user")]
+
+    def test_batch_size_100_recovers_after_a_failed_flush(self, mock_memory_client):
+        """A throttled flush with batch_size=100 must not leave every later flush over the event limit."""
+        config = AgentCoreMemoryConfig(
+            memory_id="test-memory-123", session_id="test-session-456", actor_id="test-actor-789", batch_size=100
+        )
+        manager = _create_session_manager(config, mock_memory_client)
+        payload_sizes = []
+
+        def service_create_event(**kwargs):
+            payload_sizes.append(len(kwargs["payload"]))
+            if len(payload_sizes) == 1:
+                raise ClientError({"Error": {"Code": "ThrottlingException", "Message": "Rate exceeded"}}, "CreateEvent")
+            if len(kwargs["payload"]) > 100:
+                raise ClientError({"Error": {"Code": "ValidationException", "Message": "max 100"}}, "CreateEvent")
+            return {"eventId": f"event_{len(payload_sizes)}"}
+
+        mock_memory_client.gmdp_client.create_event.side_effect = service_create_event
+
+        for i in range(150):
+            message = SessionMessage(
+                message={"role": "user", "content": [{"text": f"Message {i}"}]},
+                message_id=i,
+                created_at="2024-01-01T12:00:00Z",
+            )
+            if i == 99:
+                with pytest.raises(SessionException, match="ThrottlingException"):
+                    manager.create_message("test-session-456", "test-agent", message)
+            else:
+                manager.create_message("test-session-456", "test-agent", message)
+        manager.close()
+
+        assert max(payload_sizes) <= 100
+        assert manager.pending_message_count() == 0
 
     def test_blob_messages_sent_batched(self, batching_session_manager, mock_memory_client):
         """Test that multiple blob messages are sent as batched."""
